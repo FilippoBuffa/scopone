@@ -30,7 +30,8 @@ from __future__ import annotations
 import argparse
 import multiprocessing as mp
 import random
-from concurrent.futures import ProcessPoolExecutor
+import time
+from concurrent.futures import ProcessPoolExecutor, as_completed
 
 import torch
 
@@ -143,21 +144,47 @@ def main(argv=None) -> None:
             tasks.append((pairing_index, (specs[i], specs[j], chunk, seed_rng.randrange(2**31))))
             remaining -= chunk
 
+    total_chunks = len(tasks)
+    print(f"{len(pairings)} confronti, {total_chunks} blocchi da <= {args.chunk_hands} mani, "
+          f"{args.num_workers} worker\n", flush=True)
+
     chunk_results: dict[int, list[EvalResult]] = {p: [] for p in range(len(pairings))}
+    start_time = time.time()
+
+    def report_progress(done: int, pairing_index: int) -> None:
+        # dopo ogni blocco: avanzamento globale, ETA lineare, e parziale
+        # aggiornato del confronto a cui apparteneva il blocco
+        i, j = pairings[pairing_index]
+        partial = _merge_results(chunk_results[pairing_index])
+        elapsed = time.time() - start_time
+        eta_min = elapsed / done * (total_chunks - done) / 60
+        print(
+            f"[{done}/{total_chunks}] ({elapsed/60:.0f}min, ETA ~{eta_min:.0f}min)  "
+            f"{specs[i]} vs {specs[j]}: parziale {partial.summary()}",
+            flush=True,
+        )
+
     if args.num_workers > 0:
         executor = ProcessPoolExecutor(
             max_workers=args.num_workers, mp_context=mp.get_context("spawn"),
         )
         try:
-            for (pairing_index, _), result in zip(
-                tasks, executor.map(_play_chunk, [payload for _, payload in tasks]),
-            ):
-                chunk_results[pairing_index].append(result)
+            futures = {
+                executor.submit(_play_chunk, payload): pairing_index
+                for pairing_index, payload in tasks
+            }
+            for done, future in enumerate(as_completed(futures), start=1):
+                pairing_index = futures[future]
+                chunk_results[pairing_index].append(future.result())
+                report_progress(done, pairing_index)
         finally:
             executor.shutdown()
     else:
-        for pairing_index, payload in tasks:
+        for done, (pairing_index, payload) in enumerate(tasks, start=1):
             chunk_results[pairing_index].append(_play_chunk(payload))
+            report_progress(done, pairing_index)
+
+    print(flush=True)
 
     wins_row = {spec: 0 for spec in specs}
     for pairing_index, (i, j) in enumerate(pairings):
