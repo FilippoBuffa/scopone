@@ -51,14 +51,15 @@ from .evaluate import (
 )
 from .features import encode_action, encode_full_state, encode_observation, unseen_by_rank
 from .network import ActorCriticNet
-from .pimc import pimc_agent
+from .pimc import pimc_scores
 
 
 @dataclass
 class Decision:
     state_feat: np.ndarray
     action_feats: np.ndarray   # (N, ACTION_DIM) delle azioni legali
-    chosen_index: int          # scelta dell'esperto PIMC
+    chosen_index: int          # scelta dell'esperto PIMC (argmax dei punteggi)
+    policy_target: np.ndarray  # (N,) distribuzione soft dai punteggi di ricerca
     full_state_feat: np.ndarray
     value_target: float        # residuo di potenziale realizzato, scala del critico
 
@@ -69,18 +70,32 @@ def _potential_for(state: GameState, team: int) -> float:
 
 
 def _play_expert_hand(net: ActorCriticNet, seed: int, worlds: int, mode: str,
-                      prior_weight: float, rng: random.Random) -> list[Decision]:
-    expert = pimc_agent(net, num_worlds=worlds, mode=mode, rng=rng, prior_weight=prior_weight)
+                      prior_weight: float, rng: random.Random,
+                      temperature: float = 1.0) -> list[Decision]:
+    """Gioca una mano con l'esperto PIMC su tutti e 4 i posti. Il target di
+    policy per la distillazione e' la distribuzione SOFT dei punteggi di
+    ricerca (softmax a temperatura `temperature`, in punti-partita), non
+    l'argmax: con pochi mondi l'argmax dell'esperto contiene rumore di
+    campionamento, e distillare sull'argmax insegna anche quello. La
+    distribuzione soft comunica pure QUANTO un'azione domina le altre."""
     state = new_deal(seed=seed)
     pending: list[tuple[Decision, int, float]] = []  # (decisione, team, potenziale al momento)
 
     while not is_terminal(state):
         player = state.current_player
         team = team_of(player)
-        actions = legal_actions(state)
-        action = expert(state, player)
+        actions, scores = pimc_scores(
+            net, state, player, num_worlds=worlds, mode=mode, rng=rng,
+            prior_weight=prior_weight,
+        )
+        chosen_index = int(np.argmax(scores))
+        action = actions[chosen_index]
 
         if len(actions) > 1:
+            shifted = (scores - scores.max()) / max(temperature, 1e-6)
+            policy_target = np.exp(shifted)
+            policy_target = (policy_target / policy_target.sum()).astype(np.float32)
+
             obs = observation(state, player)
             known = obs.own_hand | obs.table | obs.captured_own_team | obs.captured_opponent_team
             danger = unseen_by_rank(known)
@@ -89,7 +104,8 @@ def _play_expert_hand(net: ActorCriticNet, seed: int, worlds: int, mode: str,
                 action_feats=np.stack(
                     [encode_action(a, danger, obs.table) for a in actions]
                 ).astype(np.float32),
-                chosen_index=actions.index(action),
+                chosen_index=chosen_index,
+                policy_target=policy_target,
                 full_state_feat=encode_full_state(state, player),
                 value_target=0.0,  # riempito a fine mano
             )
@@ -107,7 +123,7 @@ def _play_expert_hand(net: ActorCriticNet, seed: int, worlds: int, mode: str,
 
 def _worker_collect(payload) -> list[Decision]:
     torch.set_num_threads(1)
-    state_dict, arch, num_hands, seed, worlds, mode, prior_weight = payload
+    state_dict, arch, num_hands, seed, worlds, mode, prior_weight, temperature = payload
     net = ActorCriticNet(**arch)
     net.load_state_dict(state_dict)
     net.eval()
@@ -116,25 +132,27 @@ def _worker_collect(payload) -> list[Decision]:
     for _ in range(num_hands):
         decisions.extend(_play_expert_hand(
             net, seed=rng.randrange(2**31), worlds=worlds, mode=mode,
-            prior_weight=prior_weight, rng=rng,
+            prior_weight=prior_weight, rng=rng, temperature=temperature,
         ))
     return decisions
 
 
 def collect_decisions(
     net: ActorCriticNet, arch: dict, num_hands: int, seed: int | None,
-    worlds: int, mode: str, prior_weight: float, executor: ProcessPoolExecutor | None,
+    worlds: int, mode: str, prior_weight: float, temperature: float,
+    executor: ProcessPoolExecutor | None,
 ) -> list[Decision]:
     state_dict = {k: v.detach().cpu() for k, v in net.state_dict().items()}
     if executor is None:
-        return _worker_collect((state_dict, arch, num_hands, seed, worlds, mode, prior_weight))
+        return _worker_collect(
+            (state_dict, arch, num_hands, seed, worlds, mode, prior_weight, temperature))
 
     num_workers = executor._max_workers
     base, extra = divmod(num_hands, num_workers)
     seed_rng = random.Random(seed)
     payloads = [
         (state_dict, arch, base + (1 if i < extra else 0), seed_rng.randrange(2**31),
-         worlds, mode, prior_weight)
+         worlds, mode, prior_weight, temperature)
         for i in range(num_workers)
     ]
     decisions: list[Decision] = []
@@ -148,9 +166,11 @@ def distill(
     *, value_coef: float = 0.5, epochs: int = 2, batch_size: int = 1024,
     device: torch.device | str = "cpu",
 ) -> dict:
-    """Cross-entropy dell'attore verso le scelte dell'esperto + MSE del
-    critico verso gli esiti reali. Stesso batching a lunghezza variabile di
-    `ppo.ppo_update` (repeat_interleave + split sui conteggi azioni)."""
+    """Cross-entropy dell'attore verso la DISTRIBUZIONE soft dell'esperto
+    (non l'argmax: distillare l'argmax di un esperto a pochi mondi insegna
+    anche il suo rumore di campionamento) + MSE del critico verso gli esiti
+    reali. Stesso batching a lunghezza variabile di `ppo.ppo_update`
+    (repeat_interleave + split sui conteggi azioni)."""
     device = torch.device(device)
     stats = {"policy_loss": 0.0, "value_loss": 0.0}
     if not decisions:
@@ -170,7 +190,9 @@ def distill(
             all_action_feats = torch.tensor(
                 np.concatenate([d.action_feats for d in batch], axis=0),
                 dtype=torch.float32, device=device)
-            chosen = torch.tensor([d.chosen_index for d in batch], dtype=torch.long, device=device)
+            flat_targets = torch.tensor(
+                np.concatenate([d.policy_target for d in batch]),
+                dtype=torch.float32, device=device)
             value_targets = torch.tensor(
                 [d.value_target for d in batch], dtype=torch.float32, device=device)
 
@@ -181,10 +203,13 @@ def distill(
             action_embeds = net.action_encoder(all_action_feats)
             flat_logits = net.scorer(torch.cat([repeated, action_embeds], dim=-1)).squeeze(-1)
 
-            log_probs = []
-            for logits, index in zip(torch.split(flat_logits, action_counts), chosen):
-                log_probs.append(torch.log_softmax(logits, dim=-1)[index])
-            policy_loss = -torch.stack(log_probs).mean()
+            cross_entropies = []
+            for logits, target in zip(
+                torch.split(flat_logits, action_counts),
+                torch.split(flat_targets, action_counts),
+            ):
+                cross_entropies.append(-(target * torch.log_softmax(logits, dim=-1)).sum())
+            policy_loss = torch.stack(cross_entropies).mean()
 
             values = net.value_head(net.critic_torso(full_state_feats)).squeeze(-1)
             value_loss = ((values - value_targets) ** 2).mean()
@@ -208,6 +233,16 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--mode", choices=("rollout", "value"), default="value",
                         help="valutatore PIMC per la raccolta dati ('value' e' ~100x piu' veloce)")
     parser.add_argument("--prior-weight", type=float, default=2.0)
+    parser.add_argument(
+        "--distill-temperature", type=float, default=1.0,
+        help="temperatura (in punti-partita) del softmax sui punteggi di ricerca che "
+             "produce i target soft di distillazione",
+    )
+    parser.add_argument(
+        "--gate-hands", type=int, default=200,
+        help="gating stile AlphaZero: la rete di fine round sostituisce la migliore solo "
+             "se non perde contro di lei su questo numero di mani (0 = gating disattivato)",
+    )
     parser.add_argument("--epochs", type=int, default=2)
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--value-coef", type=float, default=0.5)
@@ -240,15 +275,23 @@ def train(args: argparse.Namespace) -> ActorCriticNet:
             max_workers=args.num_workers, mp_context=mp.get_context("spawn"),
         )
 
-    previous: ActorCriticNet | None = None
+    # Gating stile AlphaZero: `best` e' l'ultima rete ACCETTATA; genera i
+    # dati del round e fa da pietra di paragone. Un round che peggiora la
+    # rete (succede: la distillazione puo' degradare silenziosamente) viene
+    # scartato e si riparte dai pesi di `best`.
+    best = copy.deepcopy(net)
+    best.eval()
     try:
         for round_index in range(1, args.rounds + 1):
             round_seed = seed_rng.randrange(2**31)
 
             decisions = collect_decisions(
-                net, arch, args.hands_per_round, round_seed,
-                args.worlds, args.mode, args.prior_weight, executor,
+                best, arch, args.hands_per_round, round_seed,
+                args.worlds, args.mode, args.prior_weight,
+                args.distill_temperature, executor,
             )
+            net.load_state_dict(best.state_dict())
+            net.train()
             stats = distill(
                 net, optimizer, decisions,
                 value_coef=args.value_coef, epochs=args.epochs, device=device,
@@ -262,33 +305,29 @@ def train(args: argparse.Namespace) -> ActorCriticNet:
             net.eval()
             vs_heur = play_vs_heuristic(net, num_hands=args.eval_hands,
                                         seed=round_seed + 1, device=device)
-            print(
-                f"  greedy vs euristico: win_rate={vs_heur.win_rate:.1%} "
-                f"avg_score_diff={vs_heur.avg_score_diff:+.2f}",
-                flush=True,
-            )
-            if previous is not None:
-                vs_prev = play_match(
-                    greedy_agent(net, device), greedy_agent(previous, device),
-                    num_hands=args.eval_hands, seed=round_seed + 2,
-                )
-                print(
-                    f"  vs round precedente: win_rate={vs_prev.win_rate:.1%} "
-                    f"avg_score_diff={vs_prev.avg_score_diff:+.2f}",
-                    flush=True,
-                )
-            net.train()
+            print(f"  greedy vs euristico: {vs_heur.summary()}", flush=True)
 
-            checkpoint_path = os.path.join(args.out_dir, f"net_round{round_index}.pt")
-            torch.save(net.state_dict(), checkpoint_path)
-            print(f"  checkpoint salvato: {checkpoint_path}", flush=True)
+            accepted = True
+            if args.gate_hands > 0:
+                gate = play_match(
+                    greedy_agent(net, device), greedy_agent(best, device),
+                    num_hands=args.gate_hands, seed=round_seed + 2,
+                )
+                accepted = gate.avg_score_diff >= 0.0
+                verdict = "ACCETTATA" if accepted else "SCARTATA"
+                print(f"  gate vs migliore: {gate.summary()} -> {verdict}", flush=True)
 
-            previous = copy.deepcopy(net)
-            previous.eval()
+            if accepted:
+                best = copy.deepcopy(net)
+                best.eval()
+                checkpoint_path = os.path.join(args.out_dir, f"net_round{round_index}.pt")
+                torch.save(best.state_dict(), checkpoint_path)
+                print(f"  checkpoint salvato: {checkpoint_path}", flush=True)
     finally:
         if executor is not None:
             executor.shutdown()
 
+    net.load_state_dict(best.state_dict())
     net.eval()
     return net
 

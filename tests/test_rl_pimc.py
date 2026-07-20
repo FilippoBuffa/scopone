@@ -75,6 +75,33 @@ def test_pimc_agent_returns_legal_actions_both_modes():
         assert action in legal_actions(state)
 
 
+def test_pimc_agent_with_world_inference_returns_legal_actions():
+    # Penalita' declined-scopa + verosimiglianza dello storico attive:
+    # il percorso di ponderazione dei mondi deve reggere a meta' mano
+    # (storico ricco) e restituire azioni legali.
+    net = ActorCriticNet(**_TINY_ARCH)
+    agent = pimc_agent(
+        net, num_worlds=3, mode="value", rng=random.Random(13),
+        declined_penalty=1.2, likelihood_weighting=True,
+    )
+    state = _midgame_state(17)
+    action = agent(state, state.current_player)
+    assert action in legal_actions(state)
+
+
+def test_pimc_scores_shapes():
+    from scopone.rl.pimc import pimc_scores
+
+    net = ActorCriticNet(**_TINY_ARCH)
+    state = _midgame_state(19)
+    actions, scores = pimc_scores(
+        net, state, state.current_player, num_worlds=2, mode="value",
+        rng=random.Random(3),
+    )
+    assert len(actions) == len(scores)
+    assert len(actions) == len(legal_actions(state))
+
+
 def test_pimc_agent_plays_full_hand():
     net = ActorCriticNet(**_TINY_ARCH)
     agent = pimc_agent(net, num_worlds=2, mode="value", rng=random.Random(9))

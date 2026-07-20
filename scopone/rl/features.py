@@ -38,9 +38,9 @@ _SCOPE_NORM = 5.0
 
 _NUM_SEATS = 4
 
-OBSERVATION_DIM = NUM_CARDS * 8 + _NUM_SEATS * NUM_RANKS + NUM_RANKS + 3   # 373
-FULL_STATE_DIM = NUM_CARDS * 11 + _NUM_SEATS * NUM_RANKS + NUM_RANKS + 3  # 493
-ACTION_DIM = NUM_CARDS * 2 + 2                                            # 82
+OBSERVATION_DIM = NUM_CARDS * 8 + _NUM_SEATS * NUM_RANKS + 2 * NUM_RANKS + 3   # 383
+FULL_STATE_DIM = NUM_CARDS * 11 + _NUM_SEATS * NUM_RANKS + 2 * NUM_RANKS + 3  # 503
+ACTION_DIM = NUM_CARDS * 2 + 2                                                # 82
 
 
 def mask_to_vector(mask: int, size: int = NUM_CARDS) -> np.ndarray:
@@ -94,6 +94,19 @@ def unseen_by_rank(known: int) -> np.ndarray:
     return vec / 4.0
 
 
+def spariglio_parity(captured_all: int) -> np.ndarray:
+    """Vettore 10-dim: per ciascun rank, 1 se il rank e' "sparigliato" (un
+    numero DISPARI di copie e' gia' stato catturato, quindi ne resta in gioco
+    un numero dispari). Concetto centrale della teoria umana dello Scopone:
+    i rank sparigliati determinano chi controlla il finale di mano e le
+    ultime prese. Informazione pubblica (le prese si vedono), qui calcolata
+    esplicitamente invece che lasciata dedurre dai one-hot delle prese."""
+    counts = np.zeros(NUM_RANKS, dtype=np.int32)
+    for card in iter_cards(captured_all):
+        counts[rank_of(card) - 1] += 1
+    return (counts % 2).astype(np.float32)
+
+
 def encode_observation(obs: Observation) -> np.ndarray:
     known = obs.own_hand | obs.table | obs.captured_own_team | obs.captured_opponent_team
     return np.concatenate([
@@ -104,6 +117,7 @@ def encode_observation(obs: Observation) -> np.ndarray:
         *_played_by_seat_vectors(obs.history, obs.player),
         *_declined_scopa_vectors(obs.declined_scopa, obs.player),
         unseen_by_rank(known),
+        spariglio_parity(obs.captured_own_team | obs.captured_opponent_team),
         np.array([
             obs.scope_own_team / _SCOPE_NORM,
             obs.scope_opponent_team / _SCOPE_NORM,
@@ -138,6 +152,7 @@ def encode_full_state(state: GameState, player: int) -> np.ndarray:
         *_played_by_seat_vectors(state.history, player),
         *_declined_scopa_vectors(state.declined_scopa, player),
         unseen_by_rank(known),
+        spariglio_parity(state.captured[0] | state.captured[1]),
         np.array([
             state.scope[team] / _SCOPE_NORM,
             state.scope[opponent_team] / _SCOPE_NORM,

@@ -85,6 +85,13 @@ def parse_args(argv=None) -> argparse.Namespace:
              "corrente) come avversario - pressione punitiva costante sugli errori 'ovvi' "
              "che il pool non garantisce di punire sempre",
     )
+    parser.add_argument(
+        "--exploit", type=str, default=None,
+        help="modalita' exploiter: percorso di un checkpoint CONGELATO che fara' da "
+             "avversario in OGNI mano (ignora pool ed euristico). Misura worst-case: se "
+             "una rete fresca allenata cosi' demolisce il bersaglio, la sua policy e' "
+             "fragile e i suoi win rate medi sono cosmetici",
+    )
     return parser.parse_args(argv)
 
 
@@ -106,6 +113,15 @@ def train(args: argparse.Namespace) -> ActorCriticNet:
 
     os.makedirs(args.checkpoint_dir, exist_ok=True)
 
+    exploit_target = None
+    exploit_agent = None
+    if args.exploit:
+        from .evaluate import greedy_agent, load_checkpoint
+
+        exploit_target = load_checkpoint(args.exploit, device=device)
+        exploit_agent = greedy_agent(exploit_target, device)
+        print(f"Modalita' exploiter: bersaglio congelato {args.exploit}", flush=True)
+
     pool: list[ActorCriticNet] = []
     previous_checkpoint: ActorCriticNet | None = None
 
@@ -122,6 +138,7 @@ def train(args: argparse.Namespace) -> ActorCriticNet:
             net, args.hands_per_batch, seed=batch_seed, device=device,
             opponent_pool=pool, pool_opponent_prob=args.pool_opponent_prob,
             heuristic_opponent_prob=args.heuristic_opponent_prob,
+            fixed_opponent_agent=exploit_agent,
         )
         samples = to_training_samples(trajectories, gamma=args.gamma, gae_lambda=args.gae_lambda)
         normalize_advantages(samples)
@@ -172,6 +189,14 @@ def train(args: argparse.Namespace) -> ActorCriticNet:
                 f"(W{vs_heuristic.wins}/L{vs_heuristic.losses}/T{vs_heuristic.ties})",
                 flush=True,
             )
+
+            if exploit_target is not None:
+                # La metrica della modalita' exploiter: quanto l'exploiter
+                # sta gia' demolendo il bersaglio congelato.
+                vs_target = play_checkpoint_match(
+                    net, exploit_target, num_hands=args.eval_hands, seed=batch_seed + 4, device=device,
+                )
+                print(f"  exploiter vs bersaglio: {vs_target.summary()}", flush=True)
 
             checkpoint_path = os.path.join(args.checkpoint_dir, f"net_iter{iteration}.pt")
             torch.save(net.state_dict(), checkpoint_path)

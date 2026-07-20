@@ -93,6 +93,29 @@ class EvalResult:
     def win_rate(self) -> float:
         return self.wins / self.num_hands
 
+    def win_rate_ci(self, z: float = 1.96) -> tuple[float, float]:
+        """Intervallo di confidenza (Wilson, default 95%) sul win rate.
+        Da riportare SEMPRE accanto al win rate: su 100 mani l'intervallo e'
+        largo ~±10 punti percentuali - piu' di una volta un "miglioramento"
+        letto su campioni piccoli si e' rivelato rumore (cfr.
+        docs/APPROCCIO.md §5.2)."""
+        n = self.num_hands
+        if n == 0:
+            return (0.0, 1.0)
+        p = self.win_rate
+        denom = 1 + z * z / n
+        centre = (p + z * z / (2 * n)) / denom
+        margin = (z / denom) * ((p * (1 - p) / n + z * z / (4 * n * n)) ** 0.5)
+        return (max(0.0, centre - margin), min(1.0, centre + margin))
+
+    def summary(self) -> str:
+        low, high = self.win_rate_ci()
+        return (
+            f"win_rate={self.win_rate:.1%} (CI95 {low:.1%}-{high:.1%}) "
+            f"avg_score_diff={self.avg_score_diff:+.2f} "
+            f"(W{self.wins}/L{self.losses}/T{self.ties} su {self.num_hands})"
+        )
+
 
 def greedy_agent(net: ActorCriticNet, device: torch.device | str = "cpu") -> Agent:
     """Agente che gioca sempre l'azione con logit piu' alto (nessuna
@@ -329,11 +352,7 @@ def main(argv=None) -> None:
         agent = greedy_agent(net, device)
 
     result = play_match(agent, opponent_agent, num_hands=args.hands, seed=args.seed)
-    print(
-        f"{args.checkpoint} vs {args.opponent}: "
-        f"win_rate={result.win_rate:.1%} avg_score_diff={result.avg_score_diff:+.2f} "
-        f"(W{result.wins}/L{result.losses}/T{result.ties})"
-    )
+    print(f"{args.checkpoint} vs {args.opponent}: {result.summary()}")
 
 
 if __name__ == "__main__":

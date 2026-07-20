@@ -133,6 +133,7 @@ def play_one_hand(
     device: torch.device | str = "cpu",
     opponent_agent: Agent | None = None,
     opponent_team: int | None = None,
+    return_final_state: bool = False,
 ) -> list[Trajectory]:
     """Gioca una mano intera. Se `opponent_agent` e' fornito, la squadra
     `opponent_team` gioca con quell'agente (rete congelata dal pool storico,
@@ -173,11 +174,14 @@ def play_one_hand(
             sign = 1.0 if team == 0 else -1.0
             last_step.reward += sign * (final_potential - last_potential[team]) / 4.0
 
-    return [
+    trajectories = [
         Trajectory(player=player, steps=per_player_steps[player])
         for player in range(4)
         if per_player_steps[player]
     ]
+    if return_final_state:
+        return trajectories, state
+    return trajectories
 
 
 def generate_selfplay_batch(
@@ -188,6 +192,7 @@ def generate_selfplay_batch(
     opponent_pool: list[ActorCriticNet] | None = None,
     pool_opponent_prob: float = 0.0,
     heuristic_opponent_prob: float = 0.0,
+    fixed_opponent_agent: Agent | None = None,
 ) -> list[Trajectory]:
     """Se `opponent_pool` non e' vuoto, per ciascuna mano con probabilita'
     `pool_opponent_prob` una squadra (scelta a caso) gioca con un checkpoint
@@ -197,7 +202,12 @@ def generate_selfplay_batch(
     anch'esse in training, che non puniscono sempre gli stessi errori), e'
     una pressione punitiva costante e deterministica sugli errori "ovvi"
     (es. scartare un rank di cui restano molte copie nascoste su tavolo
-    vuoto)."""
+    vuoto).
+
+    `fixed_opponent_agent` (modalita' exploiter): se fornito, OGNI mano ha
+    quell'agente come avversario su una squadra a caso - serve ad allenare
+    una rete il cui unico compito e' battere un bersaglio congelato, la
+    misura worst-case di robustezza del bersaglio."""
     rng = random.Random(seed)
     trajectories: list[Trajectory] = []
     for _ in range(num_hands):
@@ -205,7 +215,10 @@ def generate_selfplay_batch(
 
         opponent_agent: Agent | None = None
         opponent_team = None
-        if rng.random() < heuristic_opponent_prob:
+        if fixed_opponent_agent is not None:
+            opponent_agent = fixed_opponent_agent
+            opponent_team = rng.choice((0, 1))
+        elif rng.random() < heuristic_opponent_prob:
             opponent_agent = heuristic_agent()
             opponent_team = rng.choice((0, 1))
         elif opponent_pool and rng.random() < pool_opponent_prob:

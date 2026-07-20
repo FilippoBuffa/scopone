@@ -65,6 +65,34 @@ def test_pool_opponent_prob_one_records_only_the_live_team():
         assert teams == {0} or teams == {1}
 
 
+def test_selfplay_dense_rewards_telescope_exactly_to_final_score():
+    # Il reward denso deve telescopare ESATTAMENTE al punteggio reale della
+    # mano, inclusa la regola delle carte rimaste in tavola all'ultima presa
+    # (il potenziale salta a ogni cambio di ultima-squadra-prendente, e
+    # l'assegnazione vera avviene solo sull'ultima giocata): la somma dei
+    # reward della squadra 0 deve coincidere con (punti0-punti1)/4 calcolato
+    # da score_hand sullo stato terminale REALE della stessa mano.
+    from scopone.rl.selfplay import play_one_hand
+    from scopone.scoring import score_hand
+
+    net = ActorCriticNet()
+    for seed in range(5):
+        trajectories, final_state = play_one_hand(net, seed=seed, return_final_state=True)
+        breakdown = score_hand(final_state)
+        expected_team0 = (breakdown.points[0] - breakdown.points[1]) / 4.0
+
+        total_team0 = sum(
+            step.reward for traj in trajectories if traj.player % 2 == 0
+            for step in traj.steps
+        )
+        total_team1 = sum(
+            step.reward for traj in trajectories if traj.player % 2 == 1
+            for step in traj.steps
+        )
+        assert total_team0 == pytest.approx(expected_team0)
+        assert total_team1 == pytest.approx(-expected_team0)
+
+
 def test_selfplay_dense_rewards_sum_to_zero_sum_between_teams():
     # Il reward denso (potential-based) e' costruito in modo che la SOMMA
     # dei reward di una squadra su tutta la mano coincida col reward

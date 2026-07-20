@@ -52,6 +52,7 @@ def test_expert_iteration_end_to_end_smoke(tmp_path, monkeypatch):
     args = parse_args([
         "--rounds", "1", "--hands-per-round", "2", "--worlds", "2",
         "--mode", "value", "--num-workers", "0", "--eval-hands", "2",
+        "--gate-hands", "0",  # senza gate: con 1 round di rete random il checkpoint verrebbe scartato
         "--out-dir", str(tmp_path), "--device", "cpu", "--seed", "1",
     ])
     net = train(args)
