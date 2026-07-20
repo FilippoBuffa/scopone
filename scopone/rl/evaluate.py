@@ -164,9 +164,25 @@ def heuristic_agent() -> Agent:
     return agent
 
 
+def _infer_architecture(state_dict: dict) -> dict:
+    """Deduce gli iperparametri architetturali (larghezza/profondita' del
+    torso, dimensioni di action encoder e scorer) dalle forme dei pesi, cosi'
+    che un checkpoint salvato con un'architettura diversa dai default attuali
+    (es. la rete 128-dim a 2 strati delle prime run) venga caricato sulla
+    SUA architettura invece di fallire contro i default correnti."""
+    num_torso_layers = sum(1 for k in state_dict if k.startswith("torso.") and k.endswith(".weight"))
+    return dict(
+        hidden_dim=state_dict["torso.0.weight"].shape[0],
+        num_torso_layers=num_torso_layers,
+        action_embed_dim=state_dict["action_encoder.0.weight"].shape[0],
+        scorer_hidden_dim=state_dict["scorer.0.weight"].shape[0],
+    )
+
+
 def load_checkpoint(path: str, device: torch.device | str = "cpu") -> ActorCriticNet:
-    net = ActorCriticNet()
-    state_dict = _upgrade_legacy_state_dict(torch.load(path, map_location="cpu"), net.state_dict())
+    state_dict = torch.load(path, map_location="cpu")
+    net = ActorCriticNet(**_infer_architecture(state_dict))
+    state_dict = _upgrade_legacy_state_dict(state_dict, net.state_dict())
     net.load_state_dict(state_dict)
     net.eval()
     return net.to(device)

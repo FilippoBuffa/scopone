@@ -34,6 +34,7 @@ import torch
 
 from .evaluate import greedy_agent, play_checkpoint_match, play_evaluation, play_match, play_vs_heuristic
 from .network import ActorCriticNet
+from .parallel_selfplay import ParallelDualSelfplay
 from .ppo import ppo_update
 from .returns import normalize_advantages, to_training_samples
 from .selfplay import generate_selfplay_batch_dual
@@ -81,6 +82,21 @@ def parse_args(argv=None) -> argparse.Namespace:
         help="probabilita', indipendente per ciascuna squadra, che quella squadra usi il bot "
              "euristico invece di giocare dal vivo contro l'altra rete",
     )
+    parser.add_argument(
+        "--gae-lambda", type=float, default=0.95,
+        help="lambda di GAE per il calcolo dei vantaggi (1.0 = ritorno Montecarlo puro, "
+             "il comportamento delle prime run)",
+    )
+    parser.add_argument(
+        "--hidden-dim", type=int, default=256,
+        help="larghezza dei torso attore/critico (le prime run usavano 128 a 2 strati; "
+             "ora il default e' 256 a 3 strati)",
+    )
+    parser.add_argument(
+        "--num-workers", type=int, default=24,
+        help="processi CPU paralleli per la generazione del self-play (0 = sequenziale "
+             "nel processo principale, come le prime run)",
+    )
     return parser.parse_args(argv)
 
 
@@ -127,8 +143,9 @@ def train(args: argparse.Namespace) -> tuple[ActorCriticNet, ActorCriticNet]:
     device_b = torch.device(args.device_b)
     print(f"Device A: {device_a}  Device B: {device_b}")
 
-    net_a = ActorCriticNet().to(device_a)
-    net_b = ActorCriticNet().to(device_b)
+    arch = dict(hidden_dim=args.hidden_dim)
+    net_a = ActorCriticNet(**arch).to(device_a)
+    net_b = ActorCriticNet(**arch).to(device_b)
     optimizer_a = torch.optim.Adam(net_a.parameters(), lr=args.lr)
     optimizer_b = torch.optim.Adam(net_b.parameters(), lr=args.lr)
     seed_rng = random.Random(args.seed)
@@ -136,8 +153,27 @@ def train(args: argparse.Namespace) -> tuple[ActorCriticNet, ActorCriticNet]:
     os.makedirs(args.checkpoint_dir_a, exist_ok=True)
     os.makedirs(args.checkpoint_dir_b, exist_ok=True)
 
-    pool_a: list[ActorCriticNet] = []
-    pool_b: list[ActorCriticNet] = []
+    workers = ParallelDualSelfplay(args.num_workers, arch) if args.num_workers > 0 else None
+    if workers is not None:
+        print(f"Self-play parallelo su {args.num_workers} worker CPU")
+
+    # In modalita' parallela i pool sono liste di CHIAVI registrate nei
+    # worker (gli state_dict vivono in `workers`); in modalita' sequenziale
+    # sono liste di reti congelate, come nelle prime run.
+    pool_a: list = []
+    pool_b: list = []
+
+    try:
+        _train_loop(args, net_a, net_b, optimizer_a, optimizer_b, device_a, device_b,
+                    seed_rng, workers, pool_a, pool_b)
+    finally:
+        if workers is not None:
+            workers.close()
+    return net_a, net_b
+
+
+def _train_loop(args, net_a, net_b, optimizer_a, optimizer_b, device_a, device_b,
+                seed_rng, workers, pool_a, pool_b) -> None:
     previous_a: ActorCriticNet | None = None
     previous_b: ActorCriticNet | None = None
 
@@ -150,16 +186,24 @@ def train(args: argparse.Namespace) -> tuple[ActorCriticNet, ActorCriticNet]:
         progress = (iteration - 1) / max(args.iterations - 1, 1)
         entropy_coef = args.entropy_coef + (args.entropy_coef_final - args.entropy_coef) * progress
 
-        trajectories_a, trajectories_b = generate_selfplay_batch_dual(
-            net_a, net_b, args.hands_per_batch, seed=batch_seed,
-            device_a=device_a, device_b=device_b,
-            pool_a=pool_a, pool_b=pool_b,
-            pool_opponent_prob=args.pool_opponent_prob,
-            heuristic_opponent_prob=args.heuristic_opponent_prob,
-        )
+        if workers is not None:
+            trajectories_a, trajectories_b = workers.generate(
+                net_a, net_b, args.hands_per_batch, seed=batch_seed,
+                pool_keys_a=pool_a, pool_keys_b=pool_b,
+                pool_opponent_prob=args.pool_opponent_prob,
+                heuristic_opponent_prob=args.heuristic_opponent_prob,
+            )
+        else:
+            trajectories_a, trajectories_b = generate_selfplay_batch_dual(
+                net_a, net_b, args.hands_per_batch, seed=batch_seed,
+                device_a=device_a, device_b=device_b,
+                pool_a=pool_a, pool_b=pool_b,
+                pool_opponent_prob=args.pool_opponent_prob,
+                heuristic_opponent_prob=args.heuristic_opponent_prob,
+            )
 
-        samples_a = to_training_samples(trajectories_a, gamma=args.gamma)
-        samples_b = to_training_samples(trajectories_b, gamma=args.gamma)
+        samples_a = to_training_samples(trajectories_a, gamma=args.gamma, gae_lambda=args.gae_lambda)
+        samples_b = to_training_samples(trajectories_b, gamma=args.gamma, gae_lambda=args.gae_lambda)
         normalize_advantages(samples_a)
         normalize_advantages(samples_b)
 
@@ -212,14 +256,18 @@ def train(args: argparse.Namespace) -> tuple[ActorCriticNet, ActorCriticNet]:
 
             previous_a = _frozen_copy(net_a)
             previous_b = _frozen_copy(net_b)
-            pool_a.append(_frozen_copy(net_a))
-            pool_b.append(_frozen_copy(net_b))
+            if workers is not None:
+                pool_a.append(workers.register_pool_checkpoint(net_a))
+                pool_b.append(workers.register_pool_checkpoint(net_b))
+            else:
+                pool_a.append(_frozen_copy(net_a))
+                pool_b.append(_frozen_copy(net_b))
             if len(pool_a) > args.pool_max_size:
                 pool_a.pop(0)
             if len(pool_b) > args.pool_max_size:
                 pool_b.pop(0)
-
-    return net_a, net_b
+            if workers is not None:
+                workers.prune_pool(set(pool_a) | set(pool_b))
 
 
 def main(argv=None) -> None:

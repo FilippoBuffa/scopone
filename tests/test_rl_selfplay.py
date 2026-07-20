@@ -187,6 +187,47 @@ def test_to_training_samples_computes_returns_and_advantages():
     assert samples[0].advantage == pytest.approx(2.0 * 0.9 - 0.5)
 
 
+def test_gae_lambda_one_matches_pure_montecarlo():
+    # Con lambda=1 GAE deve collassare esattamente sul ritorno Montecarlo
+    # scontato con vantaggio = ritorno - valore (comportamento storico).
+    step0 = Step(player=0, state_feat=np.zeros(1), action_feats=np.zeros((1, 1)),
+                 action_index=0, old_log_prob=0.0, full_state_feat=np.zeros(1),
+                 value=0.5, reward=1.0)
+    step1 = Step(player=0, state_feat=np.zeros(1), action_feats=np.zeros((1, 1)),
+                 action_index=0, old_log_prob=0.0, full_state_feat=np.zeros(1),
+                 value=1.0, reward=2.0)
+    traj = Trajectory(player=0, steps=[step0, step1])
+
+    samples = to_training_samples([traj], gamma=0.9, gae_lambda=1.0)
+
+    assert samples[1].return_ == pytest.approx(2.0)
+    assert samples[1].advantage == pytest.approx(2.0 - 1.0)
+    assert samples[0].return_ == pytest.approx(1.0 + 2.0 * 0.9)
+    assert samples[0].advantage == pytest.approx(1.0 + 2.0 * 0.9 - 0.5)
+
+
+def test_gae_intermediate_lambda_hand_computed():
+    # Caso a 2 step calcolato a mano:
+    # delta1 = r1 + gamma*0 - v1 = 2.0 - 1.0 = 1.0
+    # delta0 = r0 + gamma*v1 - v0 = 1.0 + 0.9*1.0 - 0.5 = 1.4
+    # adv1 = delta1 = 1.0
+    # adv0 = delta0 + gamma*lambda*adv1 = 1.4 + 0.9*0.5*1.0 = 1.85
+    step0 = Step(player=0, state_feat=np.zeros(1), action_feats=np.zeros((1, 1)),
+                 action_index=0, old_log_prob=0.0, full_state_feat=np.zeros(1),
+                 value=0.5, reward=1.0)
+    step1 = Step(player=0, state_feat=np.zeros(1), action_feats=np.zeros((1, 1)),
+                 action_index=0, old_log_prob=0.0, full_state_feat=np.zeros(1),
+                 value=1.0, reward=2.0)
+    traj = Trajectory(player=0, steps=[step0, step1])
+
+    samples = to_training_samples([traj], gamma=0.9, gae_lambda=0.5)
+
+    assert samples[1].advantage == pytest.approx(1.0)
+    assert samples[1].return_ == pytest.approx(1.0 + 1.0)   # adv + value
+    assert samples[0].advantage == pytest.approx(1.85)
+    assert samples[0].return_ == pytest.approx(1.85 + 0.5)
+
+
 def test_normalize_advantages_zero_mean_unit_std():
     samples = [
         TrainingSample(state_feat=np.zeros(1), action_feats=np.zeros((1, 1)),

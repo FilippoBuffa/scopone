@@ -52,6 +52,10 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--checkpoint-dir", type=str, default="checkpoints")
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--gamma", type=float, default=0.999)
+    parser.add_argument(
+        "--gae-lambda", type=float, default=0.95,
+        help="lambda di GAE per il calcolo dei vantaggi (1.0 = ritorno Montecarlo puro)",
+    )
     parser.add_argument("--clip-eps", type=float, default=0.2)
     parser.add_argument("--value-coef", type=float, default=0.5)
     parser.add_argument("--entropy-coef", type=float, default=0.02)
@@ -119,7 +123,7 @@ def train(args: argparse.Namespace) -> ActorCriticNet:
             opponent_pool=pool, pool_opponent_prob=args.pool_opponent_prob,
             heuristic_opponent_prob=args.heuristic_opponent_prob,
         )
-        samples = to_training_samples(trajectories, gamma=args.gamma)
+        samples = to_training_samples(trajectories, gamma=args.gamma, gae_lambda=args.gae_lambda)
         normalize_advantages(samples)
         stats = ppo_update(
             net, optimizer, samples,
