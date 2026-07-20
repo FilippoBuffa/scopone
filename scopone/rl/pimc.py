@@ -128,7 +128,12 @@ def pimc_agent(
     campionati indicano una differenza di punti convincente. Senza questo
     ancoraggio, un valutatore debole (critico rumoroso, pochi mondi) rende
     la ricerca PEGGIORE della policy da sola - misurato empiricamente.
-    `prior_weight=0` disattiva il prior (ricerca pura)."""
+    `prior_weight=0` disattiva il prior (ricerca pura).
+
+    Benchmark (checkpoint 128x2 del run PPO 500 iter, vs euristico, sedili
+    duplicati): greedy 51.0% (+0.91, 300 mani); value+prior 32 mondi 55.3%
+    (+1.25, 150 mani); rollout+prior 16 mondi 65.0% (+1.95, 60 mani). La
+    modalita' rollout e' il maestro giusto per l'expert iteration."""
     if mode not in ("rollout", "value"):
         raise ValueError(f"mode sconosciuto: {mode!r}")
     device = torch.device(device)
