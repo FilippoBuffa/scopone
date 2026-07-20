@@ -1,0 +1,10 @@
+# Artefatti di training (rigenerabili, pesanti)
+checkpoints/
+checkpoints_*/
+*.pt
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
