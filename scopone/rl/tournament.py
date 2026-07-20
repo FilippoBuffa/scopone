@@ -14,6 +14,9 @@ Specifiche agente (ripetibili in --agents):
   pimc:PATH[:MONDI[:MODE]]     ricerca PIMC sopra un checkpoint
   pimc-infer:PATH[:MONDI[:MODE]]  come pimc, con inferenza sui mondi
                                (verosimiglianza dello storico sotto la policy)
+  pimc-belief:PATH[:MONDI[:MODE]] come pimc, con mondi campionati dalla
+                               testa di belief (solo reti allenate con
+                               --belief-coef > 0)
 
 Esempio:
   python -m scopone.rl.tournament --hands 400 --agents \\
@@ -51,10 +54,11 @@ def build_agent(spec: str, seed: int | None) -> tuple[str, Agent]:
         return spec, ismcts_agent(iterations=iterations, rng=rng)
     if spec.startswith("greedy:"):
         return spec, greedy_agent(load_checkpoint(spec[len("greedy:"):]))
-    if spec.startswith("pimc:") or spec.startswith("pimc-infer:"):
+    if spec.startswith(("pimc:", "pimc-infer:", "pimc-belief:")):
         from .pimc import pimc_agent
 
         infer = spec.startswith("pimc-infer:")
+        belief = spec.startswith("pimc-belief:")
         rest = spec.split(":", 1)[1]
         parts = rest.split(":")
         path = parts[0]
@@ -63,7 +67,7 @@ def build_agent(spec: str, seed: int | None) -> tuple[str, Agent]:
         net = load_checkpoint(path)
         return spec, pimc_agent(
             net, num_worlds=worlds, mode=mode, rng=rng,
-            likelihood_weighting=infer,
+            likelihood_weighting=infer, belief_sampling=belief,
         )
     raise ValueError(f"specifica agente sconosciuta: {spec!r}")
 

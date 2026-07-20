@@ -65,6 +65,11 @@ def parse_args(argv=None) -> argparse.Namespace:
              "--entropy-coef, cosi' l'esplorazione si riduce verso fine training invece di "
              "restare costante",
     )
+    parser.add_argument(
+        "--belief-coef", type=float, default=0.25,
+        help="peso della loss ausiliaria di belief (predizione delle mani nascoste, "
+             "etichette gratis dal full state; 0 = disattivata)",
+    )
     parser.add_argument("--ppo-epochs", type=int, default=4)
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument(
@@ -145,13 +150,14 @@ def train(args: argparse.Namespace) -> ActorCriticNet:
         stats = ppo_update(
             net, optimizer, samples,
             clip_eps=args.clip_eps, value_coef=args.value_coef,
-            entropy_coef=entropy_coef, epochs=args.ppo_epochs, device=device,
+            entropy_coef=entropy_coef, belief_coef=args.belief_coef, epochs=args.ppo_epochs, device=device,
         )
 
         print(
             f"[{iteration}/{args.iterations}] "
             f"policy_loss={stats['policy_loss']:.4f} "
             f"value_loss={stats['value_loss']:.4f} "
+            f"belief_loss={stats['belief_loss']:.4f} "
             f"entropy={stats['entropy']:.4f} "
             f"entropy_coef={entropy_coef:.4f} "
             f"pool_size={len(pool)}",

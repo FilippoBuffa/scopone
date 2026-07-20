@@ -59,6 +59,11 @@ def parse_args(argv=None) -> argparse.Namespace:
         "--entropy-coef-final", type=float, default=0.002,
         help="valore di entropy_coef all'ultima iterazione, interpolato linearmente da --entropy-coef",
     )
+    parser.add_argument(
+        "--belief-coef", type=float, default=0.25,
+        help="peso della loss ausiliaria di belief (predizione delle mani nascoste, "
+             "etichette gratis dal full state; 0 = disattivata)",
+    )
     parser.add_argument("--ppo-epochs", type=int, default=4)
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument(
@@ -210,19 +215,21 @@ def _train_loop(args, net_a, net_b, optimizer_a, optimizer_b, device_a, device_b
         stats_a = ppo_update(
             net_a, optimizer_a, samples_a,
             clip_eps=args.clip_eps, value_coef=args.value_coef,
-            entropy_coef=entropy_coef, epochs=args.ppo_epochs, device=device_a,
+            entropy_coef=entropy_coef, belief_coef=args.belief_coef, epochs=args.ppo_epochs, device=device_a,
         )
         stats_b = ppo_update(
             net_b, optimizer_b, samples_b,
             clip_eps=args.clip_eps, value_coef=args.value_coef,
-            entropy_coef=entropy_coef, epochs=args.ppo_epochs, device=device_b,
+            entropy_coef=entropy_coef, belief_coef=args.belief_coef, epochs=args.ppo_epochs, device=device_b,
         )
 
         print(
             f"[{iteration}/{args.iterations}] entropy_coef={entropy_coef:.4f} "
             f"A: policy_loss={stats_a['policy_loss']:.4f} value_loss={stats_a['value_loss']:.4f} "
+            f"belief_loss={stats_a['belief_loss']:.4f} "
             f"entropy={stats_a['entropy']:.4f} pool_size={len(pool_a)} | "
             f"B: policy_loss={stats_b['policy_loss']:.4f} value_loss={stats_b['value_loss']:.4f} "
+            f"belief_loss={stats_b['belief_loss']:.4f} "
             f"entropy={stats_b['entropy']:.4f} pool_size={len(pool_b)}",
             flush=True,
         )

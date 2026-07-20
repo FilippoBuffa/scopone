@@ -206,7 +206,14 @@ def load_checkpoint(path: str, device: torch.device | str = "cpu") -> ActorCriti
     state_dict = torch.load(path, map_location="cpu")
     net = ActorCriticNet(**_infer_architecture(state_dict))
     state_dict = _upgrade_legacy_state_dict(state_dict, net.state_dict())
-    net.load_state_dict(state_dict)
+    # strict=False: i checkpoint precedenti alla testa di belief non hanno le
+    # sue chiavi - la testa resta inizializzata a caso (le sue predizioni
+    # sono inservibili su quei checkpoint: non usare belief_sampling con
+    # reti pre-belief). Le forme delle chiavi presenti restano verificate.
+    missing, unexpected = net.load_state_dict(state_dict, strict=False)
+    assert not unexpected, f"chiavi inattese nel checkpoint: {unexpected}"
+    assert all(k.startswith("belief_head.") for k in missing), \
+        f"chiavi mancanti non-belief nel checkpoint: {missing}"
     net.eval()
     return net.to(device)
 

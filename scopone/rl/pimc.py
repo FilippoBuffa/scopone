@@ -45,11 +45,21 @@ from .network import ActorCriticNet
 _HAND_SIZE = 10
 
 
-def sample_world(obs: Observation, rng: random.Random) -> GameState:
+def sample_world(
+    obs: Observation, rng: random.Random, belief_probs: "np.ndarray | None" = None,
+) -> GameState:
     """Costruisce uno stato completo casuale consistente con cio' che
     `obs.player` puo' legittimamente sapere: le carte non viste vengono
-    distribuite a caso alle 3 mani nascoste, rispettando le dimensioni reali
-    delle mani (dedotte dallo storico pubblico)."""
+    distribuite alle 3 mani nascoste rispettando le dimensioni reali delle
+    mani (dedotte dallo storico pubblico).
+
+    `belief_probs` (opzionale): matrice (NUM_CARDS, 3) di probabilita' per
+    carta sui 3 posti nascosti RELATIVI a `obs.player` (1=prossimo
+    avversario, 2=compagno, 3=avversario precedente - l'output softmax di
+    `net.belief_logits`). Se fornita, l'assegnazione delle carte e'
+    campionata in proporzione al belief (rispettando le capacita' residue
+    dei posti) invece che uniforme: mondi calibrati sull'inferenza appresa,
+    non solo sull'informazione dura."""
     player = obs.player
     team = team_of(player)
 
@@ -64,17 +74,42 @@ def sample_world(obs: Observation, rng: random.Random) -> GameState:
         if capture:
             last_capturer_team = team_of(mover)
 
+    hidden_seats = [(player + i) % NUM_PLAYERS for i in (1, 2, 3)]
+    capacity = {seat: _HAND_SIZE - played_count[seat] for seat in hidden_seats}
+    assert sum(capacity.values()) == len(unseen), "determinizzazione inconsistente con lo storico"
+
     hands = [0, 0, 0, 0]
     hands[player] = obs.own_hand
-    cursor = 0
-    for seat in range(NUM_PLAYERS):
-        if seat == player:
-            continue
-        size = _HAND_SIZE - played_count[seat]
-        for card in unseen[cursor:cursor + size]:
-            hands[seat] |= 1 << card
-        cursor += size
-    assert cursor == len(unseen), "determinizzazione inconsistente con lo storico"
+
+    if belief_probs is None:
+        cursor = 0
+        for seat in hidden_seats:
+            for card in unseen[cursor:cursor + capacity[seat]]:
+                hands[seat] |= 1 << card
+            cursor += capacity[seat]
+    else:
+        # campionamento sequenziale pesato dal belief, con vincolo esatto
+        # sulle capacita' (approssimazione della distribuzione congiunta:
+        # esatta carta per carta, condizionata alle capacita' residue)
+        for card in unseen:
+            weights = [
+                float(belief_probs[card, i]) if capacity[seat] > 0 else 0.0
+                for i, seat in enumerate(hidden_seats)
+            ]
+            total = sum(weights)
+            if total <= 0.0:
+                weights = [float(capacity[seat] > 0) for seat in hidden_seats]
+                total = sum(weights)
+            pick = rng.random() * total
+            cumulative = 0.0
+            chosen = hidden_seats[-1]
+            for weight, seat in zip(weights, hidden_seats):
+                cumulative += weight
+                if pick <= cumulative:
+                    chosen = seat
+                    break
+            hands[chosen] |= 1 << card
+            capacity[chosen] -= 1
 
     captured = [0, 0]
     captured[team] = obs.captured_own_team
@@ -194,6 +229,7 @@ def pimc_scores(
     prior_weight: float = 2.0,
     declined_penalty: float = 1.2,
     likelihood_weighting: bool = False,
+    belief_sampling: bool = False,
 ) -> tuple[list, np.ndarray]:
     """Ritorna (azioni_legali, punteggio_per_azione) - il cuore del PIMC,
     esposto separatamente da `pimc_agent` perche' l'expert iteration ha
@@ -209,6 +245,12 @@ def pimc_scores(
     - `likelihood_weighting`: log-verosimiglianza dell'intero storico sotto
       la policy (costoso: ~|storico| forward per mondo; da usare in gioco
       "serio" e nei benchmark, non nella generazione dati di massa).
+
+    `belief_sampling`: campiona i mondi dalla testa di belief della rete
+    (probabilita' per carta sul posto nascosto che la tiene) invece che
+    uniformi - richiede una rete ALLENATA con la loss di belief
+    (--belief-coef > 0); sui checkpoint pre-belief la testa e' casuale e
+    va lasciato spento.
 
     `prior_weight`: ancoraggio PUCT al ranking dell'attore, cfr. sotto in
     `pimc_agent`."""
@@ -248,11 +290,19 @@ def pimc_scores(
     if len(actions) == 1:
         return actions, np.zeros(1)
 
+    belief_probs = None
+    if belief_sampling:
+        from .features import encode_observation
+
+        obs_feat = torch.from_numpy(encode_observation(obs)).float().to(device)
+        with torch.no_grad():
+            belief_probs = torch.softmax(net.belief_logits(obs_feat), dim=-1).cpu().numpy()
+
     values = np.zeros((num_worlds, len(actions)), dtype=np.float64)
     log_weights = np.zeros(num_worlds, dtype=np.float64)
     likelihood_cache: dict = {}
     for w in range(num_worlds):
-        world = sample_world(obs, rng)
+        world = sample_world(obs, rng, belief_probs=belief_probs)
         if declined_penalty > 0.0:
             log_weights[w] += _declined_scopa_log_weight(world, obs, declined_penalty)
         if likelihood_weighting:
@@ -294,6 +344,7 @@ def pimc_agent(
     prior_weight: float = 2.0,
     declined_penalty: float = 1.2,
     likelihood_weighting: bool = False,
+    belief_sampling: bool = False,
 ) -> Agent:
     """Agente PIMC sopra `net`: argmax di `pimc_scores`. `mode`: 'rollout'
     (forte, lento) o 'value' (veloce, critico come valutatore).
@@ -318,7 +369,7 @@ def pimc_agent(
         actions, scores = pimc_scores(
             net, state, player, num_worlds=num_worlds, mode=mode, device=device,
             rng=rng, prior_weight=prior_weight, declined_penalty=declined_penalty,
-            likelihood_weighting=likelihood_weighting,
+            likelihood_weighting=likelihood_weighting, belief_sampling=belief_sampling,
         )
         return actions[int(np.argmax(scores))]
 

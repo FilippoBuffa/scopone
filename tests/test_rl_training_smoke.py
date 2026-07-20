@@ -38,7 +38,7 @@ def test_ppo_update_empty_batch_is_a_noop():
 
     stats = ppo_update(net, optimizer, [], epochs=2)
 
-    assert stats == {"policy_loss": 0.0, "value_loss": 0.0, "entropy": 0.0}
+    assert stats == {"policy_loss": 0.0, "value_loss": 0.0, "entropy": 0.0, "belief_loss": 0.0}
     for before, after in zip(params_before, net.parameters()):
         assert torch.equal(before, after)
 

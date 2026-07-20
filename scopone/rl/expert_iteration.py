@@ -163,8 +163,8 @@ def collect_decisions(
 
 def distill(
     net: ActorCriticNet, optimizer: torch.optim.Optimizer, decisions: list[Decision],
-    *, value_coef: float = 0.5, epochs: int = 2, batch_size: int = 1024,
-    device: torch.device | str = "cpu",
+    *, value_coef: float = 0.5, belief_coef: float = 0.0, epochs: int = 2,
+    batch_size: int = 1024, device: torch.device | str = "cpu",
 ) -> dict:
     """Cross-entropy dell'attore verso la DISTRIBUZIONE soft dell'esperto
     (non l'argmax: distillare l'argmax di un esperto a pochi mondi insegna
@@ -214,7 +214,18 @@ def distill(
             values = net.value_head(net.critic_torso(full_state_feats)).squeeze(-1)
             value_loss = ((values - value_targets) ** 2).mean()
 
-            loss = policy_loss + value_coef * value_loss
+            belief_loss = torch.zeros((), device=device)
+            if belief_coef > 0.0:
+                from ..cards import NUM_CARDS
+                from .ppo import belief_labels_from_full_state
+
+                belief_logits = net.belief_head(state_embeds).view(-1, NUM_CARDS, 3)
+                labels = belief_labels_from_full_state(full_state_feats)
+                belief_loss = torch.nn.functional.cross_entropy(
+                    belief_logits.reshape(-1, 3), labels.reshape(-1), ignore_index=-100,
+                )
+
+            loss = policy_loss + value_coef * value_loss + belief_coef * belief_loss
             loss.backward()
             optimizer.step()
 
@@ -246,6 +257,10 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--epochs", type=int, default=2)
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--value-coef", type=float, default=0.5)
+    parser.add_argument(
+        "--belief-coef", type=float, default=0.25,
+        help="peso della loss ausiliaria di belief anche in distillazione (0 = spenta)",
+    )
     parser.add_argument("--num-workers", type=int, default=24)
     parser.add_argument("--eval-hands", type=int, default=200)
     parser.add_argument("--out-dir", type=str, default="checkpoints_exit")
@@ -294,7 +309,8 @@ def train(args: argparse.Namespace) -> ActorCriticNet:
             net.train()
             stats = distill(
                 net, optimizer, decisions,
-                value_coef=args.value_coef, epochs=args.epochs, device=device,
+                value_coef=args.value_coef, belief_coef=args.belief_coef,
+                epochs=args.epochs, device=device,
             )
             print(
                 f"[round {round_index}/{args.rounds}] decisioni={len(decisions)} "

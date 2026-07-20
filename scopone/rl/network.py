@@ -19,7 +19,13 @@ from __future__ import annotations
 import torch
 from torch import nn
 
+from ..cards import NUM_CARDS
 from .features import ACTION_DIM, FULL_STATE_DIM, OBSERVATION_DIM
+
+# La testa di belief predice, per ciascuna carta nascosta, quale dei 3 posti
+# relativi non osservabili la tiene (1=prossimo avversario, 2=compagno,
+# 3=avversario precedente - stesso ordinamento relativo delle feature).
+NUM_HIDDEN_SEATS = 3
 
 
 def _mlp(in_dim: int, hidden_dim: int, num_layers: int) -> nn.Sequential:
@@ -54,6 +60,16 @@ class ActorCriticNet(nn.Module):
         self.critic_torso = _mlp(full_state_dim, hidden_dim, num_torso_layers)
         self.value_head = nn.Linear(hidden_dim, 1)
 
+        # Testa ausiliaria di belief (opponent modeling, stile DouZero+/
+        # Suphx): dall'embedding dell'OSSERVAZIONE (mai dallo stato completo)
+        # predice per ogni carta quale posto nascosto la tiene. Allenata in
+        # supervisione durante il self-play (le etichette sono gratis: il
+        # full state e' noto); usata dal PIMC per campionare mondi calibrati
+        # invece che uniformi. Come loss ausiliaria, spinge il torso a
+        # rappresentare l'inferenza sulle mani - tipicamente aiuta anche la
+        # policy.
+        self.belief_head = nn.Linear(hidden_dim, NUM_CARDS * NUM_HIDDEN_SEATS)
+
     def actor_logits(self, state_feat: torch.Tensor, action_feats: torch.Tensor) -> torch.Tensor:
         """state_feat: (obs_dim,). action_feats: (N, action_dim). Ritorna (N,) logit,
         uno per ciascuna delle N azioni candidate (tipicamente le sole azioni legali)."""
@@ -68,3 +84,13 @@ class ActorCriticNet(nn.Module):
         ritorno atteso per la squadra del giocatore di turno)."""
         emb = self.critic_torso(full_state_feat)
         return self.value_head(emb).squeeze(-1)
+
+    def belief_logits(self, state_feat: torch.Tensor) -> torch.Tensor:
+        """state_feat: (obs_dim,) o (B, obs_dim). Ritorna (NUM_CARDS, 3) o
+        (B, NUM_CARDS, 3): logit per carta sul posto nascosto relativo che
+        la tiene. Ha senso solo per le carte effettivamente nascoste al
+        giocatore; sulle altre l'output va ignorato (in training la loss e'
+        mascherata, in inferenza si interrogano solo le carte non viste)."""
+        emb = self.torso(state_feat)
+        logits = self.belief_head(emb)
+        return logits.view(*logits.shape[:-1], NUM_CARDS, NUM_HIDDEN_SEATS)

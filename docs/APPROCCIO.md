@@ -187,6 +187,18 @@ storico e si accumula la probabilità delle mosse altrui realmente
 giocate — idea di DeltaDou/Suphx). Attivabile con `pimc-infer:` nel
 torneo.
 
+**Testa di belief** (opponent modeling, stile DouZero+/Suphx): la rete ha
+una testa ausiliaria che, dall'osservazione, predice per ogni carta
+nascosta quale posto relativo la tiene. Allenata in supervisione durante il
+self-play con etichette gratis (il full state del critico contiene le mani
+vere; `--belief-coef`, la loss parte da ln(3)≈1.099 e scende man mano che
+la rete impara a inferire), attiva sia nel PPO che nella distillazione
+ExIt. Doppio beneficio: (a) il PIMC può campionare mondi direttamente
+calibrati (`pimc-belief:` nel torneo, `belief_sampling=True`), (b) come
+loss ausiliaria spinge il torso a rappresentare l'inferenza sulle mani.
+Attenzione: sui checkpoint allenati prima della testa (caricati con
+`strict=False`) la testa è casuale — mai usare `pimc-belief:` con quelli.
+
 **Expert iteration** (ExIt / AlphaZero-style): il PIMC gioca tutti e 4 i
 posti, l'attore si distilla sui **target soft** della ricerca (softmax a
 temperatura dei punteggi per azione — distillare l'argmax di un esperto a

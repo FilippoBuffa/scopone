@@ -40,7 +40,8 @@ def test_network_is_differentiable():
 
     logits = net.actor_logits(state_feat, action_feats)
     value = net.value(full_state_feat)
-    loss = logits.sum() + value
+    belief = net.belief_logits(state_feat)
+    loss = logits.sum() + value + belief.sum()
 
     loss.backward()
 
