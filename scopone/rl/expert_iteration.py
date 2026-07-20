@@ -1,0 +1,301 @@
+"""Expert iteration (Tier 3): la ricerca PIMC fa da insegnante alla rete.
+
+E' il cuore dello schema AlphaZero adattato all'informazione imperfetta
+(cfr. ExIt di Anthony et al. e AlphaZe**): ad ogni round
+1. l'agente PIMC costruito sulla rete corrente gioca un batch di mani
+   (tutti e 4 i posti), registrando ogni decisione: la ricerca e' un
+   OPERATORE DI MIGLIORAMENTO della policy - le sue scelte sono
+   (tendenzialmente) migliori di quelle della policy nuda;
+2. l'attore viene distillato verso le scelte della ricerca (cross-entropy
+   sulle azioni legali) e il critico verso gli esiti reali delle mani
+   (MSE sul residuo di potenziale, la stessa semantica del training PPO -
+   cfr. `pimc.py` per il perche' del residuo);
+3. la rete migliorata rende migliore la ricerca del round successivo.
+
+Nota di onesta': il guadagno per round dipende da quanto la ricerca batte
+davvero la policy nuda, che a sua volta dipende dalla qualita' del critico
+(modalita' 'value') o dal budget di rollout. Con un critico debole il
+maestro e' appena sopra l'allievo e il progresso e' lento; il prior della
+policy in `pimc_agent` garantisce comunque che il maestro non sia PEGGIORE
+dell'allievo.
+
+Uso:
+  python -m scopone.rl.expert_iteration --init checkpoints_a/net_iter500.pt \
+      --rounds 10 --hands-per-round 512 --worlds 32 --out-dir checkpoints_exit
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import os
+import random
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import dataclass
+
+import multiprocessing as mp
+
+import numpy as np
+import torch
+
+from ..engine import is_terminal, legal_actions, new_deal, observation
+from ..rules import apply_action
+from ..scoring import score_hand
+from ..state import GameState, team_of
+from .evaluate import (
+    greedy_agent,
+    heuristic_agent,
+    load_checkpoint,
+    play_match,
+    play_vs_heuristic,
+)
+from .features import encode_action, encode_full_state, encode_observation, unseen_by_rank
+from .network import ActorCriticNet
+from .pimc import pimc_agent
+
+
+@dataclass
+class Decision:
+    state_feat: np.ndarray
+    action_feats: np.ndarray   # (N, ACTION_DIM) delle azioni legali
+    chosen_index: int          # scelta dell'esperto PIMC
+    full_state_feat: np.ndarray
+    value_target: float        # residuo di potenziale realizzato, scala del critico
+
+
+def _potential_for(state: GameState, team: int) -> float:
+    breakdown = score_hand(state)
+    return float(breakdown.points[team] - breakdown.points[1 - team])
+
+
+def _play_expert_hand(net: ActorCriticNet, seed: int, worlds: int, mode: str,
+                      prior_weight: float, rng: random.Random) -> list[Decision]:
+    expert = pimc_agent(net, num_worlds=worlds, mode=mode, rng=rng, prior_weight=prior_weight)
+    state = new_deal(seed=seed)
+    pending: list[tuple[Decision, int, float]] = []  # (decisione, team, potenziale al momento)
+
+    while not is_terminal(state):
+        player = state.current_player
+        team = team_of(player)
+        actions = legal_actions(state)
+        action = expert(state, player)
+
+        if len(actions) > 1:
+            obs = observation(state, player)
+            known = obs.own_hand | obs.table | obs.captured_own_team | obs.captured_opponent_team
+            danger = unseen_by_rank(known)
+            decision = Decision(
+                state_feat=encode_observation(obs),
+                action_feats=np.stack(
+                    [encode_action(a, danger, obs.table) for a in actions]
+                ).astype(np.float32),
+                chosen_index=actions.index(action),
+                full_state_feat=encode_full_state(state, player),
+                value_target=0.0,  # riempito a fine mano
+            )
+            pending.append((decision, team, _potential_for(state, team)))
+
+        state, _is_scopa = apply_action(state, action)
+
+    decisions = []
+    for decision, team, potential in pending:
+        final_diff = _potential_for(state, team)
+        decision.value_target = (final_diff - potential) / 4.0
+        decisions.append(decision)
+    return decisions
+
+
+def _worker_collect(payload) -> list[Decision]:
+    torch.set_num_threads(1)
+    state_dict, arch, num_hands, seed, worlds, mode, prior_weight = payload
+    net = ActorCriticNet(**arch)
+    net.load_state_dict(state_dict)
+    net.eval()
+    rng = random.Random(seed)
+    decisions: list[Decision] = []
+    for _ in range(num_hands):
+        decisions.extend(_play_expert_hand(
+            net, seed=rng.randrange(2**31), worlds=worlds, mode=mode,
+            prior_weight=prior_weight, rng=rng,
+        ))
+    return decisions
+
+
+def collect_decisions(
+    net: ActorCriticNet, arch: dict, num_hands: int, seed: int | None,
+    worlds: int, mode: str, prior_weight: float, executor: ProcessPoolExecutor | None,
+) -> list[Decision]:
+    state_dict = {k: v.detach().cpu() for k, v in net.state_dict().items()}
+    if executor is None:
+        return _worker_collect((state_dict, arch, num_hands, seed, worlds, mode, prior_weight))
+
+    num_workers = executor._max_workers
+    base, extra = divmod(num_hands, num_workers)
+    seed_rng = random.Random(seed)
+    payloads = [
+        (state_dict, arch, base + (1 if i < extra else 0), seed_rng.randrange(2**31),
+         worlds, mode, prior_weight)
+        for i in range(num_workers)
+    ]
+    decisions: list[Decision] = []
+    for chunk in executor.map(_worker_collect, payloads):
+        decisions.extend(chunk)
+    return decisions
+
+
+def distill(
+    net: ActorCriticNet, optimizer: torch.optim.Optimizer, decisions: list[Decision],
+    *, value_coef: float = 0.5, epochs: int = 2, batch_size: int = 1024,
+    device: torch.device | str = "cpu",
+) -> dict:
+    """Cross-entropy dell'attore verso le scelte dell'esperto + MSE del
+    critico verso gli esiti reali. Stesso batching a lunghezza variabile di
+    `ppo.ppo_update` (repeat_interleave + split sui conteggi azioni)."""
+    device = torch.device(device)
+    stats = {"policy_loss": 0.0, "value_loss": 0.0}
+    if not decisions:
+        return stats
+
+    for _ in range(epochs):
+        order = np.random.permutation(len(decisions))
+        for start in range(0, len(order), batch_size):
+            batch = [decisions[i] for i in order[start:start + batch_size]]
+
+            state_feats = torch.tensor(
+                np.stack([d.state_feat for d in batch]), dtype=torch.float32, device=device)
+            full_state_feats = torch.tensor(
+                np.stack([d.full_state_feat for d in batch]), dtype=torch.float32, device=device)
+            action_counts = [d.action_feats.shape[0] for d in batch]
+            counts_tensor = torch.tensor(action_counts, device=device)
+            all_action_feats = torch.tensor(
+                np.concatenate([d.action_feats for d in batch], axis=0),
+                dtype=torch.float32, device=device)
+            chosen = torch.tensor([d.chosen_index for d in batch], dtype=torch.long, device=device)
+            value_targets = torch.tensor(
+                [d.value_target for d in batch], dtype=torch.float32, device=device)
+
+            optimizer.zero_grad()
+
+            state_embeds = net.torso(state_feats)
+            repeated = state_embeds.repeat_interleave(counts_tensor, dim=0)
+            action_embeds = net.action_encoder(all_action_feats)
+            flat_logits = net.scorer(torch.cat([repeated, action_embeds], dim=-1)).squeeze(-1)
+
+            log_probs = []
+            for logits, index in zip(torch.split(flat_logits, action_counts), chosen):
+                log_probs.append(torch.log_softmax(logits, dim=-1)[index])
+            policy_loss = -torch.stack(log_probs).mean()
+
+            values = net.value_head(net.critic_torso(full_state_feats)).squeeze(-1)
+            value_loss = ((values - value_targets) ** 2).mean()
+
+            loss = policy_loss + value_coef * value_loss
+            loss.backward()
+            optimizer.step()
+
+            stats = {"policy_loss": float(policy_loss.item()), "value_loss": float(value_loss.item())}
+
+    return stats
+
+
+def parse_args(argv=None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Expert iteration: PIMC insegnante della rete")
+    parser.add_argument("--init", type=str, default=None,
+                        help="checkpoint di partenza (default: rete nuova)")
+    parser.add_argument("--rounds", type=int, default=10)
+    parser.add_argument("--hands-per-round", type=int, default=512)
+    parser.add_argument("--worlds", type=int, default=32)
+    parser.add_argument("--mode", choices=("rollout", "value"), default="value",
+                        help="valutatore PIMC per la raccolta dati ('value' e' ~100x piu' veloce)")
+    parser.add_argument("--prior-weight", type=float, default=2.0)
+    parser.add_argument("--epochs", type=int, default=2)
+    parser.add_argument("--lr", type=float, default=1e-4)
+    parser.add_argument("--value-coef", type=float, default=0.5)
+    parser.add_argument("--num-workers", type=int, default=24)
+    parser.add_argument("--eval-hands", type=int, default=200)
+    parser.add_argument("--out-dir", type=str, default="checkpoints_exit")
+    parser.add_argument("--seed", type=int, default=None)
+    parser.add_argument("--device", type=str,
+                        default="cuda" if torch.cuda.is_available() else "cpu")
+    return parser.parse_args(argv)
+
+
+def train(args: argparse.Namespace) -> ActorCriticNet:
+    device = torch.device(args.device)
+    if args.init:
+        net = load_checkpoint(args.init, device=device)
+        from .evaluate import _infer_architecture
+        arch = _infer_architecture(torch.load(args.init, map_location="cpu"))
+    else:
+        net = ActorCriticNet().to(device)
+        arch = {}
+    net.train()
+    optimizer = torch.optim.Adam(net.parameters(), lr=args.lr)
+    seed_rng = random.Random(args.seed)
+    os.makedirs(args.out_dir, exist_ok=True)
+
+    executor = None
+    if args.num_workers > 0:
+        executor = ProcessPoolExecutor(
+            max_workers=args.num_workers, mp_context=mp.get_context("spawn"),
+        )
+
+    previous: ActorCriticNet | None = None
+    try:
+        for round_index in range(1, args.rounds + 1):
+            round_seed = seed_rng.randrange(2**31)
+
+            decisions = collect_decisions(
+                net, arch, args.hands_per_round, round_seed,
+                args.worlds, args.mode, args.prior_weight, executor,
+            )
+            stats = distill(
+                net, optimizer, decisions,
+                value_coef=args.value_coef, epochs=args.epochs, device=device,
+            )
+            print(
+                f"[round {round_index}/{args.rounds}] decisioni={len(decisions)} "
+                f"policy_loss={stats['policy_loss']:.4f} value_loss={stats['value_loss']:.4f}",
+                flush=True,
+            )
+
+            net.eval()
+            vs_heur = play_vs_heuristic(net, num_hands=args.eval_hands,
+                                        seed=round_seed + 1, device=device)
+            print(
+                f"  greedy vs euristico: win_rate={vs_heur.win_rate:.1%} "
+                f"avg_score_diff={vs_heur.avg_score_diff:+.2f}",
+                flush=True,
+            )
+            if previous is not None:
+                vs_prev = play_match(
+                    greedy_agent(net, device), greedy_agent(previous, device),
+                    num_hands=args.eval_hands, seed=round_seed + 2,
+                )
+                print(
+                    f"  vs round precedente: win_rate={vs_prev.win_rate:.1%} "
+                    f"avg_score_diff={vs_prev.avg_score_diff:+.2f}",
+                    flush=True,
+                )
+            net.train()
+
+            checkpoint_path = os.path.join(args.out_dir, f"net_round{round_index}.pt")
+            torch.save(net.state_dict(), checkpoint_path)
+            print(f"  checkpoint salvato: {checkpoint_path}", flush=True)
+
+            previous = copy.deepcopy(net)
+            previous.eval()
+    finally:
+        if executor is not None:
+            executor.shutdown()
+
+    net.eval()
+    return net
+
+
+def main(argv=None) -> None:
+    train(parse_args(argv))
+
+
+if __name__ == "__main__":
+    main()

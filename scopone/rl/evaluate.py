@@ -281,6 +281,7 @@ def main(argv=None) -> None:
       python -m scopone.rl.evaluate checkpoints_pool/net_iter125.pt --opponent heuristic --hands 300
       python -m scopone.rl.evaluate checkpoints_pool/net_iter125.pt --opponent random --hands 300
       python -m scopone.rl.evaluate checkpoints_pool/net_iter125.pt --opponent checkpoints_pool/net_iter25.pt
+      python -m scopone.rl.evaluate checkpoints_a/net_iter300.pt --search-worlds 20 --hands 100
     """
     import argparse
 
@@ -295,6 +296,15 @@ def main(argv=None) -> None:
     parser.add_argument(
         "--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu",
     )
+    parser.add_argument(
+        "--search-worlds", type=int, default=0,
+        help="se > 0, il checkpoint valutato gioca con la ricerca PIMC su questo numero "
+             "di determinizzazioni per mossa invece che con la policy greedy",
+    )
+    parser.add_argument(
+        "--search-mode", choices=("rollout", "value"), default="rollout",
+        help="valutatore dei mondi PIMC: 'rollout' (forte, lento) o 'value' (critico, veloce)",
+    )
     args = parser.parse_args(argv)
 
     device = torch.device(args.device)
@@ -308,7 +318,17 @@ def main(argv=None) -> None:
         opponent_net = load_checkpoint(args.opponent, device=device)
         opponent_agent = greedy_agent(opponent_net, device)
 
-    result = play_match(greedy_agent(net, device), opponent_agent, num_hands=args.hands, seed=args.seed)
+    if args.search_worlds > 0:
+        from .pimc import pimc_agent  # import pigro: pimc dipende da questo modulo
+
+        agent = pimc_agent(
+            net, num_worlds=args.search_worlds, mode=args.search_mode,
+            device=device, rng=random.Random(args.seed),
+        )
+    else:
+        agent = greedy_agent(net, device)
+
+    result = play_match(agent, opponent_agent, num_hands=args.hands, seed=args.seed)
     print(
         f"{args.checkpoint} vs {args.opponent}: "
         f"win_rate={result.win_rate:.1%} avg_score_diff={result.avg_score_diff:+.2f} "

@@ -99,6 +99,11 @@ def _build_agent(spec: str, rng: random.Random) -> tuple[Agent, str, ActorCritic
         return random_agent(rng), "random", None
     if spec == "heuristic":
         return heuristic_agent(), "heuristic", None
+    if spec.startswith("pimc:"):
+        from .pimc import pimc_agent
+
+        net = load_checkpoint(spec[len("pimc:"):])
+        return pimc_agent(net, rng=rng), spec, net
     net = load_checkpoint(spec)
     return greedy_agent(net), spec, net
 
@@ -107,11 +112,13 @@ def main(argv=None) -> None:
     parser = argparse.ArgumentParser(description="Mostra una mano giocata da agenti/checkpoint")
     parser.add_argument(
         "--team0", default="random",
-        help="'random', 'heuristic', oppure percorso di un checkpoint .pt",
+        help="'random', 'heuristic', percorso di un checkpoint .pt, oppure "
+             "'pimc:<checkpoint>' per giocarlo con la ricerca PIMC",
     )
     parser.add_argument(
         "--team1", default="random",
-        help="'random', 'heuristic', oppure percorso di un checkpoint .pt",
+        help="'random', 'heuristic', percorso di un checkpoint .pt, oppure "
+             "'pimc:<checkpoint>' per giocarlo con la ricerca PIMC",
     )
     parser.add_argument("--seed", type=int, default=None)
     args = parser.parse_args(argv)
