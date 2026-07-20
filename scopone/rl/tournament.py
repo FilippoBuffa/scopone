@@ -28,10 +28,15 @@ Esempio:
 from __future__ import annotations
 
 import argparse
+import multiprocessing as mp
 import random
+from concurrent.futures import ProcessPoolExecutor
+
+import torch
 
 from .evaluate import (
     Agent,
+    EvalResult,
     greedy_agent,
     heuristic_agent,
     load_checkpoint,
@@ -72,6 +77,29 @@ def build_agent(spec: str, seed: int | None) -> tuple[str, Agent]:
     raise ValueError(f"specifica agente sconosciuta: {spec!r}")
 
 
+def _merge_results(chunks: list[EvalResult]) -> EvalResult:
+    num_hands = sum(c.num_hands for c in chunks)
+    return EvalResult(
+        num_hands=num_hands,
+        wins=sum(c.wins for c in chunks),
+        losses=sum(c.losses for c in chunks),
+        ties=sum(c.ties for c in chunks),
+        avg_score_diff=sum(c.avg_score_diff * c.num_hands for c in chunks) / num_hands,
+    )
+
+
+def _play_chunk(payload) -> EvalResult:
+    """Worker: ricostruisce gli agenti dalle specifiche (stringhe picklabili)
+    e gioca un blocco di coppie duplicate. Ogni blocco ha il proprio seed di
+    smazzate, quindi i blocchi sono indipendenti e sommabili."""
+    torch.set_num_threads(1)
+    spec_i, spec_j, num_hands, seed = payload
+    rng = random.Random(seed)
+    _, agent_i = build_agent(spec_i, rng.randrange(2**31))
+    _, agent_j = build_agent(spec_j, rng.randrange(2**31))
+    return play_match(agent_i, agent_j, num_hands=num_hands, seed=rng.randrange(2**31))
+
+
 def parse_args(argv=None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Torneo round-robin con CI")
     parser.add_argument("--agents", nargs="+", required=True)
@@ -79,35 +107,66 @@ def parse_args(argv=None) -> argparse.Namespace:
         "--hands", type=int, default=400,
         help="mani per confronto (coppie duplicate: 400 mani = 200 smazzate x 2 sedili)",
     )
+    parser.add_argument(
+        "--num-workers", type=int, default=24,
+        help="processi paralleli: ogni confronto viene spezzato in blocchi di coppie "
+             "duplicate distribuiti sui worker (0 = sequenziale). Con agenti di ricerca "
+             "(ismcts, pimc rollout) la differenza e' tra ~1 ora e piu' di un giorno",
+    )
+    parser.add_argument(
+        "--chunk-hands", type=int, default=50,
+        help="mani per blocco (deve essere pari: le coppie duplicate non vanno spezzate)",
+    )
     parser.add_argument("--seed", type=int, default=None)
     return parser.parse_args(argv)
 
 
 def main(argv=None) -> None:
     args = parse_args(argv)
+    if args.chunk_hands % 2 != 0:
+        raise SystemExit("--chunk-hands deve essere pari (coppie duplicate)")
     seed_rng = random.Random(args.seed)
 
-    agents = []
-    for spec in args.agents:
-        name, agent = build_agent(spec, seed_rng.randrange(2**31))
-        agents.append((name, agent))
-        print(f"agente: {name}", flush=True)
+    specs = list(args.agents)
+    for spec in specs:
+        build_agent(spec, 0)  # valida subito le specifiche (checkpoint inclusi)
+        print(f"agente: {spec}", flush=True)
 
     print(f"\n{args.hands} mani per confronto (coppie duplicate a sedili invertiti)\n", flush=True)
 
-    wins_row = {name: 0 for name, _ in agents}
-    for i in range(len(agents)):
-        for j in range(i + 1, len(agents)):
-            name_i, agent_i = agents[i]
-            name_j, agent_j = agents[j]
-            result = play_match(
-                agent_i, agent_j, num_hands=args.hands, seed=seed_rng.randrange(2**31),
-            )
-            print(f"{name_i}  vs  {name_j}:\n  {result.summary()}", flush=True)
-            if result.avg_score_diff > 0:
-                wins_row[name_i] += 1
-            elif result.avg_score_diff < 0:
-                wins_row[name_j] += 1
+    pairings = [(i, j) for i in range(len(specs)) for j in range(i + 1, len(specs))]
+    tasks: list[tuple[int, tuple]] = []  # (indice pairing, payload)
+    for pairing_index, (i, j) in enumerate(pairings):
+        remaining = args.hands
+        while remaining > 0:
+            chunk = min(args.chunk_hands, remaining)
+            tasks.append((pairing_index, (specs[i], specs[j], chunk, seed_rng.randrange(2**31))))
+            remaining -= chunk
+
+    chunk_results: dict[int, list[EvalResult]] = {p: [] for p in range(len(pairings))}
+    if args.num_workers > 0:
+        executor = ProcessPoolExecutor(
+            max_workers=args.num_workers, mp_context=mp.get_context("spawn"),
+        )
+        try:
+            for (pairing_index, _), result in zip(
+                tasks, executor.map(_play_chunk, [payload for _, payload in tasks]),
+            ):
+                chunk_results[pairing_index].append(result)
+        finally:
+            executor.shutdown()
+    else:
+        for pairing_index, payload in tasks:
+            chunk_results[pairing_index].append(_play_chunk(payload))
+
+    wins_row = {spec: 0 for spec in specs}
+    for pairing_index, (i, j) in enumerate(pairings):
+        result = _merge_results(chunk_results[pairing_index])
+        print(f"{specs[i]}  vs  {specs[j]}:\n  {result.summary()}", flush=True)
+        if result.avg_score_diff > 0:
+            wins_row[specs[i]] += 1
+        elif result.avg_score_diff < 0:
+            wins_row[specs[j]] += 1
 
     print("\nclassifica (confronti diretti vinti per score diff):", flush=True)
     for name, won in sorted(wins_row.items(), key=lambda kv: -kv[1]):
